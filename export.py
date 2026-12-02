@@ -9,12 +9,14 @@ run can retry only unfinished records.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import getpass
 import json
 import os
 import sqlite3
 import sys
 import time
+from threading import Lock
 from pathlib import Path
 import unicodedata
 from typing import Any
@@ -78,6 +80,27 @@ def normalize_key(value: str) -> str:
     text = "".join(char for char in text if not unicodedata.combining(char))
     text = text.replace("đ", "d").replace("Đ", "D").lower()
     return "".join(char for char in text if char.isalnum())
+
+
+def truncate_ckdt_fields(value: Any) -> Any:
+    """Limit stored string values for keys whose names begin with ckdt_."""
+    def visit(item: Any, limit_strings: bool = False) -> Any:
+        if isinstance(item, dict):
+            return {
+                key: visit(child, str(key).lower().startswith("ckdt_"))
+                for key, child in item.items()
+            }
+        if isinstance(item, list):
+            return [visit(child, limit_strings) for child in item]
+        if limit_strings and isinstance(item, str):
+            return item[:30]
+        return item
+
+    return visit(value)
+
+
+def compact_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def flatten_record(value: Any, prefix: str = "", output: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -168,6 +191,9 @@ class Exporter:
         self.username: str | None = None
         self.password: str | None = None
         self.insecure_tls_enabled = False
+        self.auth_lock = Lock()
+        self.tls_lock = Lock()
+        self.auth_version = 0
 
     @staticmethod
     def _is_certificate_verification_error(exc: Exception) -> bool:
@@ -177,23 +203,23 @@ class Exporter:
     def _confirm_insecure_tls(self, exc: Exception) -> None:
         if not self._is_certificate_verification_error(exc):
             raise APIError(f"Lỗi kết nối TLS: {exc}") from exc
-        if self.insecure_tls_enabled:
-            return
+        with self.tls_lock:
+            if self.insecure_tls_enabled:
+                return
+            print("\nCẢNH BÁO: Chứng chỉ HTTPS không được xác minh (có thể đã hết hạn hoặc không hợp lệ).")
+            print("Nếu bỏ qua, thông tin đăng nhập và dữ liệu có thể bị chặn hoặc giả mạo trên đường truyền.")
+            confirmation = input("Chỉ tiếp tục nếu bạn chấp nhận rủi ro. Nhập BO QUA để thử lại không xác minh chứng chỉ: ").strip().upper()
+            if confirmation != "BO QUA":
+                raise APIError("Đã hủy kết nối vì chứng chỉ HTTPS không hợp lệ.") from exc
 
-        print("\nCẢNH BÁO: Chứng chỉ HTTPS không được xác minh (có thể đã hết hạn hoặc không hợp lệ).")
-        print("Nếu bỏ qua, thông tin đăng nhập và dữ liệu có thể bị chặn hoặc giả mạo trên đường truyền.")
-        confirmation = input("Chỉ tiếp tục nếu bạn chấp nhận rủi ro. Nhập BO QUA để thử lại không xác minh chứng chỉ: ").strip().upper()
-        if confirmation != "BO QUA":
-            raise APIError("Đã hủy kết nối vì chứng chỉ HTTPS không hợp lệ.") from exc
-
-        self.session.verify = False
-        self.insecure_tls_enabled = True
-        try:
-            import urllib3
-            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        except ImportError:
-            pass
-        print("Đã xác nhận bỏ qua xác minh chứng chỉ cho phiên chạy này.")
+            self.session.verify = False
+            self.insecure_tls_enabled = True
+            try:
+                import urllib3
+                urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+            except ImportError:
+                pass
+            print("Đã xác nhận bỏ qua xác minh chứng chỉ cho phiên chạy này.")
 
     def login(self, username: str, password: str) -> None:
         self.username, self.password = username, password
@@ -226,6 +252,7 @@ class Exporter:
             raise APIError("Đăng nhập không trả về refresh_token. Tài khoản có thể cần xử lý thêm trên trang web.")
 
         self.refresh_token = str(token)
+        self.auth_version += 1
         print("Đăng nhập thành công.")
 
     def _refresh_access_session(self) -> None:
@@ -249,25 +276,30 @@ class Exporter:
         if rotated_token:
             self.refresh_token = str(rotated_token)
 
-    def _recover_session(self) -> None:
-        try:
-            self._refresh_access_session()
-            print("Đã làm mới phiên đăng nhập.")
-            return
-        except APIError as refresh_error:
-            if not self.username or not self.password:
-                raise refresh_error
-            print("Refresh token hết hạn; đang đăng nhập lại để tiếp tục...")
-            self.login(self.username, self.password)
+    def _recover_session(self, observed_auth_version: int) -> None:
+        with self.auth_lock:
+            # Another worker may already have refreshed the shared session.
+            if self.auth_version != observed_auth_version:
+                return
+            try:
+                self._refresh_access_session()
+                self.auth_version += 1
+                print("Đã làm mới phiên đăng nhập.")
+            except APIError as refresh_error:
+                if not self.username or not self.password:
+                    raise refresh_error
+                print("Refresh token hết hạn; đang đăng nhập lại để tiếp tục...")
+                self.login(self.username, self.password)
 
     def get_json(self, url: str, *, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None) -> tuple[Any, requests.Response]:
         refreshed = False
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
+                request_auth_version = self.auth_version
                 response = self.session.get(url, params=params, headers=headers, timeout=(15, 120))
                 if response.status_code == 401 and not refreshed:
-                    self._recover_session()
+                    self._recover_session(request_auth_version)
                     refreshed = True
                     continue
                 if response.status_code == 429 or response.status_code >= 500:
@@ -279,13 +311,13 @@ class Exporter:
                     body = parse_json_response(response)
                 except APIError as exc:
                     if exc.auth_expired and not refreshed:
-                        self._recover_session()
+                        self._recover_session(request_auth_version)
                         refreshed = True
                         continue
                     raise
                 return body, response
             except requests.exceptions.SSLError as exc:
-                if self.insecure_tls_enabled or not self._is_certificate_verification_error(exc):
+                if not self._is_certificate_verification_error(exc):
                     raise APIError(f"Lỗi kết nối TLS: {exc}") from exc
                 self._confirm_insecure_tls(exc)
                 continue
@@ -304,7 +336,7 @@ class Exporter:
                 time.sleep(delay)
         raise APIError(f"Hết số lần thử request: {last_error}", getattr(last_error, "status_code", None))
 
-    def list_all_ids(self, page_size: int, rescan: bool = False) -> None:
+    def list_all_ids(self, page_size: int, rescan: bool = False, max_pages: int | None = None) -> None:
         if rescan:
             self.set_meta("list_next_page", "1")
             self.set_meta("list_token", "")
@@ -315,6 +347,9 @@ class Exporter:
 
         page = int(self.get_meta("list_next_page") or "1")
         token = self.get_meta("list_token") or ""
+        if max_pages is not None and page > max_pages:
+            print(f"Checkpoint đã có danh sách đến trang {page - 1}; không tải thêm vì giới hạn test là {max_pages} trang.")
+            return
         restarted_listing = False
         print(f"Đang lấy danh sách ID từ trang {page}...")
 
@@ -364,10 +399,16 @@ class Exporter:
             if page >= total_pages:
                 self.set_meta("list_complete", "1")
                 break
+            if max_pages is not None and page >= max_pages:
+                print(f"Đã lấy đủ {max_pages} trang cho lượt test; danh sách checkpoint chưa đánh dấu hoàn tất.")
+                break
             page, token = next_page, next_token
 
         self.db.commit()
-        print(f"Hoàn tất danh sách: {self.count_ids()} mã Check Up ID.")
+        if self.get_meta("list_complete") == "1":
+            print(f"Hoàn tất danh sách: {self.count_ids()} mã Check Up ID.")
+        else:
+            print(f"Checkpoint hiện có {self.count_ids()} mã Check Up ID; có thể tiếp tục lấy danh sách ở lần chạy sau.")
 
     @staticmethod
     def _list_id_rows(rows: list[Any]) -> list[tuple[str, str]]:
@@ -375,7 +416,7 @@ class Exporter:
         for row in rows:
             if not isinstance(row, dict) or row.get("check_up_id") in (None, ""):
                 continue
-            stored.append((str(row["check_up_id"]), json.dumps(row, ensure_ascii=False)))
+            stored.append((str(row["check_up_id"]), compact_json(truncate_ckdt_fields(row))))
         return stored
 
     def get_meta(self, key: str) -> str | None:
@@ -389,19 +430,46 @@ class Exporter:
     def count_ids(self) -> int:
         return int(self.db.execute("SELECT COUNT(*) FROM ids").fetchone()[0])
 
-    def export_details(self, excel_path: Path, flush_every: int = 100) -> tuple[int, int]:
-        pending = self.db.execute(
-            "SELECT check_up_id, list_json FROM ids WHERE status != 'done' ORDER BY rowid"
-        ).fetchall()
+    def export_details(
+        self,
+        excel_path: Path,
+        page_size: int = 100,
+        max_pages: int | None = None,
+        workers: int = 1,
+        flush_every: int = 100,
+    ) -> tuple[int, int]:
+        if max_pages is None:
+            pending = self.db.execute(
+                "SELECT check_up_id, list_json FROM ids WHERE status != 'done' ORDER BY rowid"
+            ).fetchall()
+        else:
+            pending = self.db.execute(
+                "SELECT check_up_id, list_json FROM ids WHERE status != 'done' "
+                "AND check_up_id IN (SELECT check_up_id FROM ids ORDER BY rowid LIMIT ?) ORDER BY rowid",
+                (page_size * max_pages,),
+            ).fetchall()
         print(f"Đang lấy chi tiết {len(pending)} hồ sơ chưa hoàn tất...")
         success_count = 0
         failure_count = 0
+        completed_count = 0
 
-        for index, (check_up_id, list_json) in enumerate(pending, start=1):
+        def fetch_detail(index: int, item: tuple[str, str]) -> tuple[str, str, Any, Exception | None]:
+            check_up_id, list_json = item
             print(f"Đang lấy chi tiết {index}/{len(pending)}: Check Up ID {check_up_id}", flush=True)
             try:
                 detail_url = f"{DETAIL_BASE_URL}/{quote(str(check_up_id), safe='')}/click"
                 body, _ = self.get_json(detail_url)
+                return check_up_id, list_json, body, None
+            except Exception as exc:
+                return check_up_id, list_json, None, exc
+
+        def save_result(result: tuple[str, str, Any, Exception | None]) -> None:
+            nonlocal success_count, failure_count, completed_count
+            check_up_id, list_json, body, fetch_error = result
+            completed_count += 1
+            try:
+                if fetch_error:
+                    raise fetch_error
                 detail = response_data(body)
                 if isinstance(detail, dict) and isinstance(detail.get("data"), dict):
                     detail = detail["data"]
@@ -426,8 +494,9 @@ class Exporter:
                 elif row["gender"] == "female":
                     row["gender"] = "Nữ"
 
-                serialized = json.dumps(row, ensure_ascii=False)
-                raw_json = json.dumps({"detail_response": body, "list_record": json.loads(list_json)}, ensure_ascii=False)
+                limited_body = truncate_ckdt_fields(body)
+                serialized = compact_json(row)
+                raw_json = compact_json({"detail_response": limited_body, "list_record": json.loads(list_json)})
                 self.db.execute(
                     "INSERT OR REPLACE INTO records(check_up_id, row_json, raw_json) VALUES (?, ?, ?)",
                     (str(check_up_id), serialized, raw_json),
@@ -441,13 +510,22 @@ class Exporter:
                 failure_count += 1
                 print(f"  Lỗi hồ sơ {check_up_id}: {exc}. Đã lưu để thử lại lần sau.")
 
-            if index % 25 == 0 or index == len(pending):
+            if completed_count % 25 == 0 or completed_count == len(pending):
                 done = self.db.execute("SELECT COUNT(*) FROM ids WHERE status='done'").fetchone()[0]
                 print(f"  Tiến độ: {done}/{self.count_ids()} hoàn tất; lần chạy này lỗi {failure_count}.")
             if success_count and success_count % flush_every == 0:
-                write_excel(self.db, excel_path)
+                write_excel(self.db, excel_path, max_records=page_size * max_pages if max_pages is not None else None)
 
-        write_excel(self.db, excel_path)
+        if workers == 1:
+            for index, item in enumerate(pending, start=1):
+                save_result(fetch_detail(index, item))
+        else:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="export-detail") as pool:
+                futures = [pool.submit(fetch_detail, index, item) for index, item in enumerate(pending, start=1)]
+                for future in as_completed(futures):
+                    save_result(future.result())
+
+        write_excel(self.db, excel_path, max_records=page_size * max_pages if max_pages is not None else None)
         return success_count, failure_count
 
 
@@ -480,6 +558,37 @@ def initialize_db(path: Path) -> sqlite3.Connection:
             "(SELECT check_up_id FROM records WHERE raw_json IS NULL)"
         )
     db.commit()
+
+    # One-time migration: trim existing ckdt_* text, compact stored JSON, and
+    # reclaim unused SQLite pages so old checkpoints benefit as well.
+    migrated = db.execute("SELECT value FROM meta WHERE key='storage_format_v2'").fetchone()
+    storage_changed = False
+    if not migrated:
+        for table, columns in (("ids", ("list_json",)), ("records", ("row_json", "raw_json"))):
+            selected = ", ".join(["check_up_id", *columns])
+            cursor = db.execute(f"SELECT {selected} FROM {table}")
+            while batch := cursor.fetchmany(100):
+                for record in batch:
+                    check_up_id, *json_values = record
+                    values: list[str | None] = []
+                    for raw_value in json_values:
+                        if raw_value is None:
+                            values.append(None)
+                            continue
+                        try:
+                            normalized = compact_json(truncate_ckdt_fields(json.loads(raw_value)))
+                        except (TypeError, ValueError):
+                            normalized = raw_value
+                        values.append(normalized)
+                        storage_changed |= normalized != raw_value
+                    if values:
+                        assignments = ", ".join(f"{column}=?" for column in columns)
+                        db.execute(f"UPDATE {table} SET {assignments} WHERE check_up_id=?", (*values, check_up_id))
+        db.execute("INSERT INTO meta(key, value) VALUES ('storage_format_v2', '1')")
+        db.commit()
+        if storage_changed:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            db.execute("VACUUM")
     return db
 
 
@@ -499,6 +608,8 @@ def flatten_all_fields(value: Any, prefix: str = "", output: dict[str, Any] | No
             flatten_all_fields(child, f"{prefix}[{index}]", output)
     else:
         value_key = prefix.rsplit(".", 1)[-1].lower()
+        if value_key.startswith("ckdt_") and isinstance(value, str):
+            value = value[:30]
         if isinstance(value, (int, float)) and not isinstance(value, bool) and (
             value_key == "id" or value_key.endswith("_id") or value_key.startswith("ma_") or value_key.endswith("_code")
         ):
@@ -511,7 +622,7 @@ def flatten_all_fields(value: Any, prefix: str = "", output: dict[str, Any] | No
     return output
 
 
-def write_excel(db: sqlite3.Connection, path: Path) -> None:
+def write_excel(db: sqlite3.Connection, path: Path, max_records: int | None = None) -> None:
     try:
         from openpyxl import Workbook
         from openpyxl.cell import WriteOnlyCell
@@ -521,9 +632,15 @@ def write_excel(db: sqlite3.Connection, path: Path) -> None:
         raise APIError("Thiếu thư viện openpyxl. Cài bằng: py -m pip install -r requirements.txt") from exc
 
     temp_path = path.with_suffix(path.suffix + ".tmp")
+    filter_clause = ""
+    query_params: tuple[int, ...] = ()
+    if max_records is not None:
+        filter_clause = " AND check_up_id IN (SELECT check_up_id FROM ids ORDER BY rowid LIMIT ?)"
+        query_params = (max_records,)
     fields: set[str] = set()
     for (check_up_id, raw_json) in db.execute(
-        "SELECT check_up_id, raw_json FROM records WHERE raw_json IS NOT NULL ORDER BY rowid"
+        f"SELECT check_up_id, raw_json FROM records WHERE raw_json IS NOT NULL{filter_clause} ORDER BY rowid",
+        query_params,
     ):
         source = json.loads(raw_json)
         flattened = flatten_all_fields(source)
@@ -545,7 +662,9 @@ def write_excel(db: sqlite3.Connection, path: Path) -> None:
         header_cells.append(cell)
     sheet.append(header_cells)
     sheet.freeze_panes = "A2"
-    record_count = int(db.execute("SELECT COUNT(*) FROM records WHERE raw_json IS NOT NULL").fetchone()[0])
+    record_count = int(db.execute(
+        f"SELECT COUNT(*) FROM records WHERE raw_json IS NOT NULL{filter_clause}", query_params
+    ).fetchone()[0])
     sheet.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{record_count + 1}"
     sheet.column_dimensions["A"].width = 8
     for index in range(2, len(headers) + 1):
@@ -553,7 +672,8 @@ def write_excel(db: sqlite3.Connection, path: Path) -> None:
         sheet.column_dimensions[column].width = min(32, max(14, len(str(headers[index - 1])) + 2))
 
     for index, (check_up_id, raw_json) in enumerate(db.execute(
-        "SELECT check_up_id, raw_json FROM records WHERE raw_json IS NOT NULL ORDER BY rowid"
+        f"SELECT check_up_id, raw_json FROM records WHERE raw_json IS NOT NULL{filter_clause} ORDER BY rowid",
+        query_params,
     ), start=1):
         source = json.loads(raw_json)
         flattened = flatten_all_fields(source)
@@ -580,6 +700,24 @@ def main() -> int:
     if args.page_size < 1 or args.retries < 0:
         parser.error("--page-size phải lớn hơn 0 và --retries không được âm.")
 
+    raw_pages = input("Số trang cần xuất (nhấn Enter để xuất toàn bộ): ").strip()
+    max_pages: int | None = None
+    if raw_pages:
+        try:
+            max_pages = int(raw_pages)
+        except ValueError:
+            parser.error("Số trang test phải là số nguyên dương hoặc để trống.")
+        if max_pages < 1:
+            parser.error("Số trang test phải lớn hơn 0.")
+
+    raw_workers = input("Số luồng lấy dữ liệu đồng thời (nhấn Enter để dùng 1): ").strip()
+    try:
+        workers = int(raw_workers) if raw_workers else 1
+    except ValueError:
+        parser.error("Số luồng phải là số nguyên từ 1 đến 32.")
+    if workers < 1 or workers > 32:
+        parser.error("Số luồng phải nằm trong khoảng 1 đến 32.")
+
     username = input("Tài khoản: ").strip()
     password = getpass.getpass("Mật khẩu: ")
     if not username or not password:
@@ -597,16 +735,17 @@ def main() -> int:
 
     db = initialize_db(db_path)
     exporter = Exporter(db, args.retries)
+    max_records = args.page_size * max_pages if max_pages is not None else None
     try:
         exporter.login(username, password)
-        exporter.list_all_ids(args.page_size, args.rescan_list)
-        success, failures = exporter.export_details(excel_path)
+        exporter.list_all_ids(args.page_size, args.rescan_list, max_pages)
+        success, failures = exporter.export_details(excel_path, args.page_size, max_pages, workers)
     except KeyboardInterrupt:
-        write_excel(db, excel_path)
+        write_excel(db, excel_path, max_records=max_records)
         print("Đã dừng. Checkpoint được giữ lại; chạy lại lệnh để tiếp tục.", file=sys.stderr)
         return 130
     except Exception as exc:
-        write_excel(db, excel_path)
+        write_excel(db, excel_path, max_records=max_records)
         print(f"Xuất bị dừng: {exc}", file=sys.stderr)
         print("Checkpoint đã lưu. Chạy lại cùng lệnh để tiếp tục.", file=sys.stderr)
         return 1
@@ -617,8 +756,19 @@ def main() -> int:
     with sqlite3.connect(db_path) as summary_db:
         remaining = int(summary_db.execute("SELECT COUNT(*) FROM ids WHERE status != 'done'").fetchone()[0])
         total = int(summary_db.execute("SELECT COUNT(*) FROM ids").fetchone()[0])
-    print(f"Xong lượt này: {success} thành công, {failures} lỗi; tổng {total}, còn {remaining} cần thử lại.")
-    print(f"Excel hiện có {total - remaining} hồ sơ: {excel_path}")
+        if max_records is None:
+            excel_records = int(summary_db.execute("SELECT COUNT(*) FROM records WHERE raw_json IS NOT NULL").fetchone()[0])
+        else:
+            excel_records = int(summary_db.execute(
+                "SELECT COUNT(*) FROM records WHERE raw_json IS NOT NULL AND check_up_id IN "
+                "(SELECT check_up_id FROM ids ORDER BY rowid LIMIT ?)",
+                (max_records,),
+            ).fetchone()[0])
+    print(f"Xong lượt này: {success} thành công, {failures} lỗi; tổng {total}, còn {remaining} chưa hoàn tất.")
+    print(f"Excel hiện có {excel_records} hồ sơ: {excel_path}")
+    if max_pages is not None:
+        print(f"Lượt test giới hạn {max_pages} trang đầu ({max_records} ID tối đa). Nhấn Enter ở câu hỏi số trang lần sau để tiếp tục toàn bộ.")
+        return 1 if failures else 0
     if remaining:
         print("Chạy lại cùng lệnh để thử tiếp các ID chưa hoàn tất.")
         return 1
